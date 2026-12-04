@@ -322,6 +322,7 @@ public:
         RegisterDistros();
         Diag("mounts=" + std::to_string(mounts_.size()));
         RegisterVhdColumns();
+        FollowCurrentFolder();
 
         // 兜底入口：没有发行版时也要有条命令，告诉用户为什么点不出东西。
         if (mounts_.empty()) {
@@ -366,12 +367,18 @@ public:
             const std::string id = m->mount_id;
             (void)OnSettingsCommand("settings.open." + id, [this, id] { OpenMount(id); });
         }
-        const auto page_status = SettingsPage({Name(), [this] { return SettingsTree(); }, {}, {}});
+        const auto page_status =
+            SettingsPage({Name(), [this] { return SettingsTree(); }, {{"show_column", "true"}}, {}});
         Diag("settings page status=" + std::to_string(page_status));
         return page_status;
     }
 
-    void OnStop() override { mounts_.clear(); }
+    void OnStop() override {
+        context_sub_.Reset();
+        distro_column_.reset();
+        context_ = {};
+        mounts_.clear();
+    }
 
 private:
     struct Mount {
@@ -547,6 +554,13 @@ private:
 
         return ModelTree(Page("page", {
             Section("distros", Text(Tr("WSL 发行版", "WSL 發行版", "WSL distributions")), std::move(rows)),
+            Section("column", Text(Tr("列表", "列表", "File list")), {
+                SwitchRow("show_column",
+                          Text(Tr("显示发行版列", "顯示發行版欄", "Show the distribution column")),
+                          Text(Tr("仅当当前文件夹里有 WSL 虚拟磁盘时出现", "僅當目前資料夾裡有 WSL 虛擬磁碟時出現",
+                                  "Only in folders that contain a WSL virtual disk")),
+                          "show_column", {}),
+            }),
             Section("about", Text(Tr("说明", "說明", "About")), {
                 Body("about.body",
                      Text(Tr("每个发行版在 Pulse 里作为一个虚拟文件系统打开，可浏览、可复制出来、可粘贴进去。",
@@ -566,7 +580,7 @@ private:
     }
 
     // 状态栏点击：一个发行版直接进；多个弹选择器，状态栏永远只占一格。
-    // 详细信息列 + 图标角标：让 vhdx 在列表里直接显示属于哪个发行版。
+    // 图标角标常驻（只有命中项才画），详细信息列按文件夹出现，见 SyncDistroColumn。
     void RegisterVhdColumns() {
         auto index = std::make_shared<std::map<std::wstring, std::string>>();
         for (const auto& m : mounts_) {
@@ -577,41 +591,102 @@ private:
         std::shared_ptr<const std::map<std::wstring, std::string>> frozen = index;
         vhd_index_ = frozen;
 
+        ColumnSpec badge;
+        badge.id = "wslbadge";
+        badge.title = Text(Tr("WSL 发行版", "WSL 發行版", "WSL distro"));
+        badge.extensions = ".vhdx";
+        badge.applies_to = PULSE_COLUMN_APPLIES_FILES;
+        const auto badge_status = AddBadge(badge, [frozen](const ColumnItem& item) -> std::optional<BadgeIcon> {
+            if (frozen->find(NormalizePath(std::string(item.path))) == frozen->end()) return std::nullopt;
+            BadgeIcon icon;
+            icon.icon = "disk";
+            icon.tone = PULSE_COLUMN_TONE_ACCENT;
+            return icon;
+        });
+        Diag("badge status=" + std::to_string(badge_status));
+    }
+
+    // 宿主会把注册的列加进每个详情视图的表头：常驻注册就会在无关文件夹里
+    // 留一个空表头。这里只认"当前文件夹里真有某个发行版的虚拟磁盘"。
+    bool KnownDistroFolder(const std::string& directory_utf8) const {
+        if (directory_utf8.empty() || !vhd_index_ || vhd_index_->empty()) return false;
+        std::wstring folder = NormalizePath(directory_utf8);
+        while (!folder.empty() && folder.back() == 0x5C) folder.pop_back();
+        if (folder.empty()) return false;
+        for (const auto& entry : *vhd_index_) {
+            const size_t slash = entry.first.find_last_of(0x5C);
+            if (slash == std::wstring::npos || slash == 0) continue;
+            if (entry.first.substr(0, slash) == folder) return true;
+        }
+        return false;
+    }
+
+    // 进出这类文件夹时注册/注销列；开关关掉时任何文件夹都不注册。
+    void SyncDistroColumn(const std::string& directory) {
+        column_dir_ = directory;
+        const bool show = column_enabled_ && KnownDistroFolder(directory);
+        if (show == (distro_column_ != nullptr)) return;
+        if (show) RegisterDistroColumn();
+        else if (distro_column_) {
+            distro_column_.reset();   // 注销，宿主随即去掉表头
+            Diag("column removed");
+        }
+    }
+
+    void RegisterDistroColumn() {
+        if (distro_column_ || !vhd_index_) return;
+        ColumnsClient* columns = Columns();
+        if (!columns) {
+            Diag("column: pulse.columns unavailable");
+            return;
+        }
         ColumnSpec column;
         column.id = "distro";
         column.title = Text(Tr("WSL 发行版", "WSL 發行版", "WSL distro"));
         column.extensions = ".vhdx";
         column.width_dip = 150;
         column.applies_to = PULSE_COLUMN_APPLIES_FILES;
-        static std::atomic<int> column_logged{0};
-        static std::atomic<int> badge_logged{0};
-        const auto column_status = AddColumn(column, [frozen](const ColumnItem& item) -> std::optional<ColumnText> {
+        const auto frozen = vhd_index_;
+        auto reg = std::make_unique<ColumnsClient::Registration>();
+        const PulseStatus st = columns->AddColumn(column, [frozen](const ColumnItem& item) -> std::optional<ColumnText> {
             const auto it = frozen->find(NormalizePath(std::string(item.path)));
-            if (column_logged.fetch_add(1) < 8)
-                Diag(std::string("column query ") + std::string(item.path) + (it == frozen->end() ? " -> miss" : " -> hit"));
             if (it == frozen->end()) return std::nullopt;
             ColumnText out;
             out.text = it->second;
             out.tone = PULSE_COLUMN_TONE_ACCENT;
             return out;
-        });
+        }, *reg);
+        Diag("column add status=" + std::to_string(st) + " dir=" + column_dir_);
+        if (st == PULSE_OK) distro_column_ = std::move(reg);
+    }
 
-        ColumnSpec badge;
-        badge.id = "wslbadge";
-        badge.title = column.title;
-        badge.extensions = ".vhdx";
-        badge.applies_to = PULSE_COLUMN_APPLIES_FILES;
-        const auto badge_status = AddBadge(badge, [frozen](const ColumnItem& item) -> std::optional<BadgeIcon> {
-            const bool hit = frozen->find(NormalizePath(std::string(item.path))) != frozen->end();
-            if (badge_logged.fetch_add(1) < 8)
-                Diag(std::string("badge query ") + std::string(item.path) + (hit ? " -> hit" : " -> miss"));
-            if (!hit) return std::nullopt;
-            BadgeIcon icon;
-            icon.icon = "disk";
-            icon.tone = PULSE_COLUMN_TONE_ACCENT;
-            return icon;
-        });
-        Diag("column status=" + std::to_string(column_status) + " badge status=" + std::to_string(badge_status));
+    // 订阅当前文件夹，列跟着目录走；设置页的开关一改也重新算。
+    void FollowCurrentFolder() {
+        if (auto ctx = ContextClient::TryQuery(HostApi())) {
+            context_ = std::move(*ctx);
+            const PulseStatus sub = context_.Subscribe(
+                [this](const FolderContext& c) {
+                    if (c.FolderChanged() || c.changes == 0) SyncDistroColumn(c.directory);
+                },
+                context_sub_);
+            Diag("context subscribe status=" + std::to_string(sub));
+            FolderContext now;
+            if (context_.Get(now) == PULSE_OK) SyncDistroColumn(now.directory);
+        } else {
+            Diag("context unavailable: column stays off");
+        }
+        if (Settings().Available()) {
+            // 回调可能不在 UI 线程，注册/注销列只能在 UI 线程做。
+            Settings().OnReady([this] { (void)Post([this] { ApplyColumnSetting(); }); });
+            Settings().OnChanged([this] { (void)Post([this] { ApplyColumnSetting(); }); });
+        }
+    }
+
+    void ApplyColumnSetting() {
+        const bool next = Settings().GetBool("show_column", true);
+        if (next == column_enabled_) return;
+        column_enabled_ = next;
+        SyncDistroColumn(column_dir_);
     }
 
     // 双击/打开 .vhdx 时：匹配到发行版就跳它的目录，否则交回系统默认程序。
@@ -724,6 +799,12 @@ private:
     VfsClient vfs_{};
     std::vector<std::unique_ptr<Mount>> mounts_;
     std::shared_ptr<const std::map<std::wstring, std::string>> vhd_index_;  // vhdx 路径 -> 发行版名
+    ContextClient context_{};
+    ContextClient::Subscription context_sub_;
+    // 只在当前文件夹有发行版虚拟磁盘时注册；离开就注销，表头跟着消失。
+    std::unique_ptr<ColumnsClient::Registration> distro_column_;
+    bool column_enabled_ = true;  // 设置页的「显示发行版列」
+    std::string column_dir_;      // 最近一次判定依据的目录（UTF-8）
 };
 
 PULSE_APP(WslFilesystem)

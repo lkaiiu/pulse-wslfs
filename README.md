@@ -15,8 +15,10 @@ directories, copy files out to Windows, and paste files in.
   One VFS provider per distribution over the 9P share.
 - 双向复制、目录创建、重命名、删除
   Two-way copy, mkdir, rename, delete.
-- `.vhdx` 在文件列表里有发行版列与角标；右键「打开对应的 WSL 发行版」直接进入所属发行版
-  `.vhdx` files carry a distribution column and icon badge; the context command opens the owning distribution.
+- `.vhdx` 在文件列表里有角标；发行版所在的文件夹才显示发行版列（插件设置里可关掉这一列），右键「打开对应的 WSL 发行版」直接进入所属发行版
+  `.vhdx` files carry an icon badge; the distribution column shows only in a folder that holds a
+  distribution's virtual disk (and can be switched off on the plugin's settings page), and the
+  context command opens the owning distribution.
 - 底栏常驻项「WSL 发行版」，一个直接进、多个弹选择器
   A status-bar item opens the distribution directly, or shows a picker when there are several.
 
