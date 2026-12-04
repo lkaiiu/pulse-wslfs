@@ -1,0 +1,31 @@
+{
+  "apiVersion": 1,
+  "id": "com.lkaiiu.pulse.wslfs",
+  "name": "WSL 文件系统",
+  "activation": "startup",
+  "resources": [
+    "operations.own",
+    "settings.own",
+    "context.read"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "open-vhdx",
+        "title": {
+          "zh": "打开对应的 WSL 发行版",
+          "tw": "開啟對應的 WSL 發行版",
+          "en": "Open its WSL distribution"
+        },
+        "kinds": [
+          "files"
+        ],
+        "minSelection": 1,
+        "maxSelection": 1,
+        "extensions": [
+          ".vhdx"
+        ]
+      }
+    ]
+  }
+}
